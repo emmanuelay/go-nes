@@ -31,35 +31,37 @@ September 2023 (`3880f34`).
   scanlines, 50 frames per second and the PAL APU timing (blargg's PAL APU
   tests pass). So is the Dendy, the Russian Famicom clone: 50 frames per
   second with NTSC-like CPU and PPU timing and a late vblank, so NTSC
-  games keep their timing within a frame. A game's region comes from its NES 2.0
-  header or its file name, as in "(Europe)"; the macOS app can also force
-  one.
+  games keep their timing within a frame. A game's region comes from its
+  NES 2.0 header or its file name, as in "(Europe)"; the macOS app can also
+  force one.
+- Save states are complete. MMC5 state now loads correctly. The MMC3 IRQ
+  watcher, the controller shift registers and some PPU sprite state are now
+  saved too. Older save states still load.
+
+### Sound
+
+- The noise channel plays at its correct pitch: its shift register was
+  clocked at about half the rate the period table gives, an octave low.
 - Sound is resampled band-limited: every change in the APU's output is
   placed at its exact time as a smoothed step, instead of taking every
   37th value, which folded high notes and noise back down as whistling
-  tones (aliasing drops from -9 dB to -69 dB on a high pulse note). The
-  output is stereo, with the channels placed apart by an adjustable width;
-  at 0 it is the console's mono mix.
+  tones (aliasing drops from -9 dB to -69 dB on a high pulse note).
+- Stereo: the channels can be placed apart by an adjustable width; at 0 it
+  is the console's mono mix.
 - Voice options reshape how the channels sound without changing what the
   games do: the triangle bass can be a smooth triangle or a sine instead
   of its buzzy 32-step staircase, the pulses can be softened with a filter
   that follows each note, and the noise drums can be softened. Original is
   the default and is exactly the console's sound.
-- A Sound Designer (macOS app, Window menu) shapes your own voices: the
-  bass and each pulse duty get a waveform built from 16 harmonic bars,
-  starting from presets (sine, sawtooth, organ, flute, brass, the
-  console's own waves and more), and the drums get tone and level
-  controls. Designs play band-limited, follow the game's notes and volume,
-  and are heard live in running games; a test phrase plays them on their
-  own.
-- The noise channel plays at its correct pitch: its shift register was
-  clocked at about half the rate the period table gives.
+- A Sound Designer (macOS app) shapes your own voices: the bass and each
+  pulse duty get a waveform built from 16 harmonic bars, starting from
+  presets (sine, sawtooth, organ, flute, brass, the console's own waves
+  and more), and the drums get tone and level controls. Designs play
+  band-limited, follow the game's notes and volume, and are heard live in
+  running games; a test phrase plays them on their own.
 - Expansion audio: the sound chips of the Konami VRC6 and VRC7 (an FM
   synthesizer, from Yamaha's YM2413), the MMC5 and the Sunsoft 5B are
   emulated and mixed with the APU, as on a Famicom.
-- Save states are complete. MMC5 state now loads correctly. The MMC3 IRQ
-  watcher, the controller shift registers and some PPU sprite state are now
-  saved too. Older save states still load.
 
 ### Mappers
 
@@ -67,8 +69,8 @@ Added: MMC5 (5), MMC2 (9), MMC4 (10), Color Dreams (11), Konami VRC2 and
 VRC4 (21, 22, 23, 25), VRC6 (24, 26) and VRC7 (85), Action 53 (28),
 BNROM/NINA-001 (34), GxROM (66), Sunsoft FME-7/5B (69), Irem/Jaleco 78,
 TxSROM (118) and UNROM variant 180. NES 2.0 headers are read, submappers
-included, and the mappers share a common base. The MMC3's IRQ counter is clocked from PPU A12, as on the
-hardware.
+included, and the mappers share a common base. The MMC3's IRQ counter is
+clocked from PPU A12, as on the hardware.
 
 ### Native macOS app (`macos/`)
 
@@ -88,6 +90,11 @@ library. It needs macOS 26 or later on Apple Silicon.
   sprites per scanline.
 - **Display effects.** Metal ports of the GLFW shaders: sharp or smooth
   scaling, scanlines, CRT, LCD and colorize, plus overscan cropping.
+- **Sound.** Stereo with an adjustable width, voice options for the bass,
+  melody and drums (Settings › Sound), and the Sound Designer (Window ›
+  Sound Designer, ⌥⌘D) for your own.
+- **Region.** Games run on the console they were made for (NTSC, PAL or
+  Dendy), or on one you choose (Settings › Display).
 - **Game controllers.** Rebindable buttons. Joy-Cons and other pads are
   polled at 240 Hz.
 - **Keyboard.** Two players, with rebindable keys.
@@ -98,7 +105,8 @@ library. It needs macOS 26 or later on Apple Silicon.
 
 - PortAudio is replaced by [Oto](https://github.com/ebitengine/oto), so no C
   audio library is needed. GLFW is upgraded to 3.3.
-- An in-game menu (Esc) has display shaders, volume, save states and controls.
+- An in-game menu (Esc) has display shaders, volume, stereo width, voices
+  (Original or Enhanced), save states and controls.
 - Player 2 keyboard controls, rebindable keys, and the standard gamepad
   mapping.
 - Frames are paced against the display's refresh by the clock, not vsync
