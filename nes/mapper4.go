@@ -18,8 +18,7 @@ type Mapper4 struct {
 	counter   byte
 	irqEnable bool
 
-	// A12 watching (not saved: it settles within a scanline)
-	dots   uint64 // PPU dots since power-on
+	// A12 watching, timed with the PPU's count of dots
 	a12    bool
 	a12Low uint64 // dot on which A12 last went low
 }
@@ -57,7 +56,7 @@ type mapper4Extra struct {
 }
 
 func (m *Mapper4) saveExtra(encoder *gob.Encoder) error {
-	return encoder.Encode(mapper4Extra{m.dots, m.a12Low, m.a12})
+	return encoder.Encode(mapper4Extra{m.console.PPU.dots, m.a12Low, m.a12})
 }
 
 func (m *Mapper4) loadExtra(decoder *gob.Decoder) error {
@@ -65,7 +64,9 @@ func (m *Mapper4) loadExtra(decoder *gob.Decoder) error {
 	if err := decoder.Decode(&e); err != nil {
 		return err
 	}
-	m.dots, m.a12Low, m.a12 = e.Dots, e.A12Low, e.A12
+	// the count is the PPU's, but nothing else depends on it: taking the
+	// saved one makes the next save the same as one that was never loaded
+	m.console.PPU.dots, m.a12Low, m.a12 = e.Dots, e.A12Low, e.A12
 	return nil
 }
 
@@ -80,10 +81,6 @@ func (m *Mapper4) Load(decoder *gob.Decoder) error {
 	return decoder.Decode(&m.irqEnable)
 }
 
-func (m *Mapper4) Step() {
-	m.dots++
-}
-
 // ppuBus clocks the scanline counter when PPU A12 rises after being low
 // for a while. With the usual setup (background tiles at $0000, sprites
 // at $1000) that happens once per line, on the first sprite fetch.
@@ -91,11 +88,11 @@ func (m *Mapper4) ppuBus(address uint16) {
 	high := address&0x1000 != 0
 	switch {
 	case high && !m.a12:
-		if m.dots-m.a12Low >= a12Filter {
+		if m.console.PPU.dots-m.a12Low >= a12Filter {
 			m.clockCounter()
 		}
 	case !high && m.a12:
-		m.a12Low = m.dots
+		m.a12Low = m.console.PPU.dots
 	}
 	m.a12 = high
 }

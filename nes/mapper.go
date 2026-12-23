@@ -9,8 +9,6 @@ type Mapper interface {
 	// Read and Write handle PPU $0000-$1FFF and CPU $4020-$FFFF.
 	Read(address uint16) byte
 	Write(address uint16, value byte)
-	// Step runs once per PPU dot.
-	Step()
 	Save(encoder *gob.Encoder) error
 	Load(decoder *gob.Decoder) error
 }
@@ -27,8 +25,9 @@ type cpuCycleMapper interface {
 	cpuCycle()
 }
 
-// ppuBusMapper is implemented by mappers that watch the PPU address bus;
-// ppuBus sees every address the PPU puts on it.
+// ppuBusMapper is implemented by mappers that watch line A12 of the PPU
+// address bus; ppuBus sees every address the PPU puts on it that changes
+// A12, and the first one after a save state is loaded.
 type ppuBusMapper interface {
 	ppuBus(address uint16)
 }

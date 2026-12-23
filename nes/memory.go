@@ -21,6 +21,8 @@ func (mem *cpuMemory) Read(address uint16) byte {
 	switch {
 	case address < 0x2000:
 		return mem.console.RAM[address%0x0800]
+	case address >= 0x4020: // checked early: most reads are RAM or cartridge
+		return mem.console.Mapper.Read(address)
 	case address < 0x4000:
 		return mem.console.PPU.readRegister(0x2000 + address%8)
 	case address == 0x4015:
@@ -35,8 +37,6 @@ func (mem *cpuMemory) Read(address uint16) byte {
 		// write-only APU registers, $4014 and unmapped space: open bus,
 		// the last value on the CPU's data bus
 		return mem.console.CPU.bus
-	case address >= 0x4020:
-		return mem.console.Mapper.Read(address)
 	default:
 		log.Fatalf("unhandled cpu memory read at address: 0x%04X", address)
 	}
@@ -86,31 +86,30 @@ func NewPPUMemory(console *Console) Memory {
 }
 
 func (mem *ppuMemory) Read(address uint16) byte {
+	return mem.console.PPU.read(address)
+}
+
+// read is what Read of the PPU's Memory does. The PPU's own fetches use
+// it directly: there are tens of thousands of them per frame.
+func (ppu *PPU) read(address uint16) byte {
 	address = address % 0x4000
-	if hook := mem.console.PPU.busHook; hook != nil {
-		hook(address)
-	}
+	ppu.putAddress(address)
 	switch {
 	case address < 0x2000:
-		return mem.console.Mapper.Read(address)
+		return ppu.console.Mapper.Read(address)
 	case address < 0x3F00:
-		if nt := mem.console.nameTables; nt != nil {
+		if nt := ppu.console.nameTables; nt != nil {
 			return nt.readNameTable(address)
 		}
-		return mem.console.PPU.nameTableData[mem.console.Cartridge.nameTableIndex(address)]
-	case address < 0x4000:
-		return mem.console.PPU.readPalette(address % 32)
+		return ppu.nameTableData[ppu.console.Cartridge.nameTableIndex(address)]
 	default:
-		log.Fatalf("unhandled ppu memory read at address: 0x%04X", address)
+		return ppu.readPalette(address % 32)
 	}
-	return 0
 }
 
 func (mem *ppuMemory) Write(address uint16, value byte) {
 	address = address % 0x4000
-	if hook := mem.console.PPU.busHook; hook != nil {
-		hook(address)
-	}
+	mem.console.PPU.putAddress(address)
 	switch {
 	case address < 0x2000:
 		mem.console.Mapper.Write(address, value)

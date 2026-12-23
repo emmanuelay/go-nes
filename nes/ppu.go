@@ -1,6 +1,7 @@
 package nes
 
 import (
+	"encoding/binary"
 	"encoding/gob"
 	"image"
 )
@@ -14,11 +15,10 @@ type PPU struct {
 	Frame    uint64 // frame counter
 
 	// storage variables
-	paletteData   [32]byte
-	nameTableData [4096]byte // 2 KiB in the console, plus 2 KiB for four-screen cartridges
-	oamData       [256]byte
-	front         *image.RGBA
-	back          *image.RGBA
+	paletteData [32]byte
+	oamData     [256]byte
+	front       *image.RGBA
+	back        *image.RGBA
 
 	// PPU registers
 	v uint16 // current vram address (15 bit)
@@ -78,8 +78,9 @@ type PPU struct {
 	extraPositions  [56]byte
 	extraPriorities [56]byte
 
-	// busHook, if set, sees every address the PPU puts on its address
-	// bus (for mappers that watch it, like the MMC3's A12 counter)
+	// busHook, if set, sees the addresses the PPU puts on its address bus
+	// that change line A12 (for mappers that watch it, like the MMC3's
+	// A12 counter)
 	busHook func(address uint16)
 
 	// $2000 PPUCTRL
@@ -109,12 +110,95 @@ type PPU struct {
 
 	// $2007 PPUDATA
 	bufferedData byte // for buffered reads
+
+	// The rest is derived from the state above to make rendering a dot
+	// cheap. It is not part of save states: Load rebuilds it.
+
+	// colors is the screen colour (from Palette) of each palette entry,
+	// as the 4 bytes of an RGBA pixel
+	colors [32]uint32
+
+	// spriteLine is what the sprites in the sprite slots show in each
+	// column of the line: 0 where they are transparent, or else a
+	// palette entry and the sprite* flags of the frontmost sprite. It is
+	// rebuilt before use when spriteLineStale is set. The 8 columns past
+	// the screen are for sprites that stick out on the right.
+	spriteLine      [256 + 8]byte
+	spriteLineStale bool
+
+	// busA12 is line A12 of the last address busHook saw, or busUnknown
+	busA12 uint16
+
+	// dots counts the PPU dots run since power-on, for mappers that
+	// measure time in dots
+	dots uint64
+
+	// 2 KiB in the console, plus 2 KiB for four-screen cartridges. It is
+	// the last field so that the fields used on every dot are near the
+	// start of the PPU, which makes for shorter code.
+	nameTableData [4096]byte
+}
+
+// busUnknown as busA12 makes busHook see the next address whatever it
+// is.
+const busUnknown = 0xFFFF
+
+// flags in spriteLine, above the palette entry in bits 0-4
+const (
+	spriteBehind = 0x20 // behind the background
+	spriteZero   = 0x40 // sprite 0
+)
+
+// pixelMux is the palette entry a pixel shows, given what the sprites
+// (as in spriteLine) and the background put there, with muxZeroHit set
+// if it is a sprite 0 hit. It is a table because the branches to work
+// it out per pixel are hard to predict where the picture is busy.
+var pixelMux [128][16]byte
+
+const muxZeroHit = 0x80
+
+func init() {
+	for sprite := range pixelMux {
+		for background := range pixelMux[sprite] {
+			// the backdrop colour where both are transparent
+			color := byte(background)
+			if background%4 == 0 {
+				color = 0
+			}
+			if sprite != 0 {
+				if color == 0 {
+					color = byte(sprite) & 0x1F
+				} else {
+					if sprite&spriteZero != 0 {
+						color |= muxZeroHit
+					}
+					if sprite&spriteBehind == 0 {
+						color = color&muxZeroHit | byte(sprite)&0x1F
+					}
+				}
+			}
+			pixelMux[sprite][background] = color
+		}
+	}
+}
+
+// tileRow has the 8 bits of a pattern byte spread out to bit 0 of the 8
+// nibbles of a row of pixels, the leftmost pixel in the top nibble.
+var tileRow [256]uint32
+
+func init() {
+	for b := range tileRow {
+		for bit := range 8 {
+			tileRow[b] |= uint32(b>>bit&1) << (4 * bit)
+		}
+	}
 }
 
 func NewPPU(console *Console) *PPU {
 	ppu := PPU{Memory: NewPPUMemory(console), console: console, timing: &ntscTiming}
 	ppu.front = image.NewRGBA(image.Rect(0, 0, 256, 240))
 	ppu.back = image.NewRGBA(image.Rect(0, 0, 256, 240))
+	ppu.updateColors()
 	ppu.Reset()
 	return &ppu
 }
@@ -220,6 +304,9 @@ func (ppu *PPU) Load(decoder *gob.Decoder) error {
 	decoder.Decode(&ppu.flagSpriteOverflow)
 	decoder.Decode(&ppu.oamAddress)
 	decoder.Decode(&ppu.bufferedData)
+	ppu.updateColors()
+	ppu.spriteLineStale = true
+	ppu.busA12 = busUnknown
 	return nil
 }
 
@@ -244,6 +331,17 @@ func (ppu *PPU) writePalette(address uint16, value byte) {
 		address -= 16
 	}
 	ppu.paletteData[address] = value
+	ppu.updateColors()
+}
+
+// updateColors recomputes colors from the palette. Palette writes are
+// rare (a few dozen per frame at most) next to the pixels that look it
+// up.
+func (ppu *PPU) updateColors() {
+	for i := range ppu.colors {
+		c := Palette[ppu.readPalette(uint16(i))%64]
+		ppu.colors[i] = uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | uint32(c.A)<<24
+	}
 }
 
 // The PPU's data bus to the CPU keeps the last value driven on it (the
@@ -469,8 +567,16 @@ func (ppu *PPU) idleAddress() {
 	if rendering && (ppu.ScanLine < 240 || ppu.ScanLine == ppu.timing.preLine) {
 		return
 	}
-	if ppu.busHook != nil {
-		ppu.busHook(ppu.v & 0x3FFF)
+	ppu.putAddress(ppu.v & 0x3FFF)
+}
+
+// putAddress puts an address on the PPU's address bus. Mappers that
+// watch the bus only look at A12, and most addresses leave it as it
+// was: busHook is not called for those.
+func (ppu *PPU) putAddress(address uint16) {
+	if ppu.busHook != nil && address&0x1000 != ppu.busA12 {
+		ppu.busA12 = address & 0x1000
+		ppu.busHook(address)
 	}
 }
 
@@ -554,98 +660,67 @@ func (ppu *PPU) clearVerticalBlank() {
 	ppu.nmiChange()
 }
 
-func (ppu *PPU) fetchNameTableByte() {
-	v := ppu.v
-	address := 0x2000 | (v & 0x0FFF)
-	ppu.nameTableByte = ppu.Read(address)
-}
-
-func (ppu *PPU) fetchAttributeTableByte() {
-	v := ppu.v
-	address := 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07)
-	shift := ((v >> 4) & 4) | (v & 2)
-	ppu.attributeTableByte = ((ppu.Read(address) >> shift) & 3) << 2
-}
-
-func (ppu *PPU) fetchLowTileByte() {
+// tileAddress returns the address of the low pattern byte of the row of
+// the fetched tile that v points to.
+func (ppu *PPU) tileAddress() uint16 {
 	fineY := (ppu.v >> 12) & 7
 	table := ppu.flagBackgroundTable
 	tile := ppu.nameTableByte
-	address := 0x1000*uint16(table) + uint16(tile)*16 + fineY
-	ppu.lowTileByte = ppu.Read(address)
+	return 0x1000*uint16(table) + uint16(tile)*16 + fineY
 }
 
-func (ppu *PPU) fetchHighTileByte() {
-	fineY := (ppu.v >> 12) & 7
-	table := ppu.flagBackgroundTable
-	tile := ppu.nameTableByte
-	address := 0x1000*uint16(table) + uint16(tile)*16 + fineY
-	ppu.highTileByte = ppu.Read(address + 8)
-}
-
+// storeTileData puts the fetched tile row in the low half of tileData:
+// per pixel, the attribute bits above the two pattern bits.
 func (ppu *PPU) storeTileData() {
-	var data uint32
-	for i := 0; i < 8; i++ {
-		a := ppu.attributeTableByte
-		p1 := (ppu.lowTileByte & 0x80) >> 7
-		p2 := (ppu.highTileByte & 0x80) >> 6
-		ppu.lowTileByte <<= 1
-		ppu.highTileByte <<= 1
-		data <<= 4
-		data |= uint32(a | p1 | p2)
-	}
+	data := uint32(ppu.attributeTableByte)*0x11111111 |
+		tileRow[ppu.lowTileByte] | tileRow[ppu.highTileByte]<<1
+	// the pattern bytes are used up; a store without new fetches (when
+	// rendering is turned on in the middle of a tile) gets blank ones
+	ppu.lowTileByte = 0
+	ppu.highTileByte = 0
 	ppu.tileData |= uint64(data)
 }
 
-func (ppu *PPU) fetchTileData() uint32 {
-	return uint32(ppu.tileData >> 32)
-}
-
+// backgroundPixel returns the pixel the shift registers put out: the one
+// that fine X selects of the 8 in the top half of tileData.
 func (ppu *PPU) backgroundPixel() byte {
-	if ppu.flagShowBackground == 0 {
-		return 0
-	}
-	data := ppu.fetchTileData() >> ((7 - ppu.x) * 4)
-	return byte(data & 0x0F)
+	return byte(ppu.tileData>>(60-4*(ppu.x&7))) & 0x0F
 }
 
-func (ppu *PPU) spritePixel() (byte, byte) {
-	if ppu.flagShowSprites == 0 {
-		return 0, 0
-	}
+// buildSpriteLine fills in spriteLine from the sprite slots. Where
+// sprites overlap, the first one with an opaque pixel wins.
+func (ppu *PPU) buildSpriteLine() {
+	ppu.spriteLine = [len(ppu.spriteLine)]byte{}
 	for i := 0; i < ppu.spriteCount; i++ {
-		offset := (ppu.Cycle - 1) - int(ppu.spritePositions[i])
-		if offset < 0 || offset > 7 {
-			continue
+		var flags byte
+		if ppu.spritePriorities[i] != 0 {
+			flags |= spriteBehind
 		}
-		offset = 7 - offset
-		color := byte((ppu.spritePatterns[i] >> byte(offset*4)) & 0x0F)
-		if color%4 == 0 {
-			continue
+		if ppu.spriteIndexes[i] == 0 {
+			flags |= spriteZero
 		}
-		return byte(i), color
+		ppu.drawSprite(ppu.spritePositions[i], ppu.spritePatterns[i], flags)
 	}
 	for i := 0; i < ppu.extraCount; i++ {
-		offset := (ppu.Cycle - 1) - int(ppu.extraPositions[i])
-		if offset < 0 || offset > 7 {
-			continue
+		var flags byte
+		if ppu.extraPriorities[i] != 0 {
+			flags |= spriteBehind
 		}
-		color := byte((ppu.extraPatterns[i] >> byte((7-offset)*4)) & 0x0F)
-		if color%4 == 0 {
-			continue
-		}
-		return byte(8 + i), color
+		ppu.drawSprite(ppu.extraPositions[i], ppu.extraPatterns[i], flags)
 	}
-	return 0, 0
+	ppu.spriteLineStale = false
 }
 
-// spritePriority returns the priority bit (0: in front of the background)
-// of the sprite spritePixel returned as i.
-func (ppu *PPU) spritePriority(i byte) byte {
-	if i >= 8 {
-		return ppu.extraPriorities[i-8]
+// drawSprite puts the opaque pixels of a sprite row at column x in
+// spriteLine, where no earlier sprite is.
+func (ppu *PPU) drawSprite(x byte, pattern uint32, flags byte) {
+	line := ppu.spriteLine[x : int(x)+8]
+	for i := range line {
+		color := byte(pattern>>(28-4*i)) & 0x0F
+		if color%4 != 0 && line[i] == 0 {
+			line[i] = 0x10 | color | flags
+		}
 	}
-	return ppu.spritePriorities[i]
 }
 
 // renderBackdrop outputs the pixel of a dot on which rendering is
@@ -656,41 +731,13 @@ func (ppu *PPU) renderBackdrop() {
 	if v := ppu.v & 0x3FFF; v >= 0x3F00 {
 		color = v % 32
 	}
-	ppu.back.SetRGBA(ppu.Cycle-1, ppu.ScanLine, Palette[ppu.readPalette(color)%64])
+	ppu.setPixel(ppu.Cycle-1, ppu.ScanLine, ppu.colors[color])
 }
 
-func (ppu *PPU) renderPixel() {
-	x := ppu.Cycle - 1
-	y := ppu.ScanLine
-	background := ppu.backgroundPixel()
-	i, sprite := ppu.spritePixel()
-	if x < 8 && ppu.flagShowLeftBackground == 0 {
-		background = 0
-	}
-	if x < 8 && ppu.flagShowLeftSprites == 0 {
-		sprite = 0
-	}
-	b := background%4 != 0
-	s := sprite%4 != 0
-	var color byte
-	if !b && !s {
-		color = 0
-	} else if !b && s {
-		color = sprite | 0x10
-	} else if b && !s {
-		color = background
-	} else {
-		if i < 8 && ppu.spriteIndexes[i] == 0 && x < 255 {
-			ppu.flagSpriteZeroHit = 1
-		}
-		if ppu.spritePriority(i) == 0 {
-			color = sprite | 0x10
-		} else {
-			color = background
-		}
-	}
-	c := Palette[ppu.readPalette(uint16(color))%64]
-	ppu.back.SetRGBA(x, y, c)
+// setPixel sets a pixel of the frame being drawn.
+func (ppu *PPU) setPixel(x, y int, color uint32) {
+	i := (y*256 + x) * 4
+	binary.LittleEndian.PutUint32(ppu.back.Pix[i:i+4], color)
 }
 
 // spriteAddress returns the address of the low pattern byte of the given
@@ -722,23 +769,28 @@ func (ppu *PPU) spriteAddress(tile, attributes byte, row int) uint16 {
 // 257-320: for each of the 8 slots two (garbage) nametable reads and the
 // two pattern bytes. Empty slots fetch tile $FF.
 func (ppu *PPU) fetchSprite() {
-	slot := (ppu.Cycle - 257) / 8
-	tile, attributes, row := byte(0xFF), byte(0), 0
-	if slot < ppu.spriteCount {
-		i := int(ppu.spriteIndexes[slot])
-		tile = ppu.oamData[i*4+1]
-		attributes = ppu.oamData[i*4+2]
-		row = ppu.spriteRows[slot]
-	}
-	switch (ppu.Cycle - 257) % 8 {
+	dot := uint(ppu.Cycle - 257)
+	switch phase := dot % 8; phase {
 	case 0, 2:
-		ppu.Read(0x2000 | ppu.v&0x0FFF)
-	case 4:
-		ppu.spriteLow = ppu.Read(ppu.spriteAddress(tile, attributes, row))
-	case 6:
-		high := ppu.Read(ppu.spriteAddress(tile, attributes, row) + 8)
+		ppu.read(0x2000 | ppu.v&0x0FFF)
+	case 4, 6:
+		slot := int(dot / 8)
+		tile, attributes, row := byte(0xFF), byte(0), 0
+		if slot < ppu.spriteCount {
+			i := int(ppu.spriteIndexes[slot])
+			tile = ppu.oamData[i*4+1]
+			attributes = ppu.oamData[i*4+2]
+			row = ppu.spriteRows[slot]
+		}
+		address := ppu.spriteAddress(tile, attributes, row)
+		if phase == 4 {
+			ppu.spriteLow = ppu.read(address)
+			break
+		}
+		high := ppu.read(address + 8)
 		if slot < ppu.spriteCount {
 			ppu.spritePatterns[slot] = spritePattern(attributes, ppu.spriteLow, high)
+			ppu.spriteLineStale = true
 		}
 	}
 }
@@ -811,6 +863,14 @@ func (ppu *PPU) evaluateSprites() {
 		count = 8
 	}
 	ppu.spriteCount = count
+	ppu.spriteLineStale = true
+}
+
+// clearSprites empties the sprite slots.
+func (ppu *PPU) clearSprites() {
+	ppu.spriteCount = 0
+	ppu.extraCount = 0
+	ppu.spriteLineStale = true
 }
 
 // overflowScanDot emulates the hardware's sprite evaluation over dots
@@ -854,6 +914,16 @@ func (ppu *PPU) overflowScanDot() int {
 
 // tick updates Cycle, ScanLine and Frame counters
 func (ppu *PPU) tick() {
+	// most dots only move on to the next: no NMI is on its way and the
+	// end of the line is not near
+	if ppu.nmiDelay == 0 && ppu.Cycle < skipCheckDot {
+		ppu.Cycle++
+		return
+	}
+	ppu.tickSlow()
+}
+
+func (ppu *PPU) tickSlow() {
 	if ppu.nmiDelay > 0 {
 		ppu.nmiDelay--
 		if ppu.nmiDelay == 0 && ppu.nmiOutput && ppu.nmiOccurred {
@@ -889,92 +959,134 @@ func (ppu *PPU) tick() {
 func (ppu *PPU) Step() {
 	ppu.tick()
 
-	renderingEnabled := ppu.flagShowBackground != 0 || ppu.flagShowSprites != 0
-	preLine := ppu.ScanLine == ppu.timing.preLine
-	visibleLine := ppu.ScanLine < 240
-	// postLine := ppu.ScanLine == 240
-	renderLine := preLine || visibleLine
-	preFetchCycle := ppu.Cycle >= 321 && ppu.Cycle <= 336
-	visibleCycle := ppu.Cycle >= 1 && ppu.Cycle <= 256
-	fetchCycle := preFetchCycle || visibleCycle
+	cycle := ppu.Cycle
+	line := ppu.ScanLine
+	renderingEnabled := ppu.flagShowBackground|ppu.flagShowSprites != 0
+	visibleLine := line < 240
 
-	// background logic
-	if !renderingEnabled && visibleLine && visibleCycle {
-		ppu.renderBackdrop()
-	}
-	if renderingEnabled {
-		if visibleLine && visibleCycle {
-			ppu.renderPixel()
-		}
-		if renderLine && fetchCycle {
-			ppu.tileData <<= 4
-			switch ppu.Cycle % 8 {
-			case 1:
-				ppu.fetchNameTableByte()
-			case 3:
-				ppu.fetchAttributeTableByte()
-			case 5:
-				ppu.fetchLowTileByte()
-			case 7:
-				ppu.fetchHighTileByte()
-			case 0:
-				ppu.storeTileData()
-			}
-		}
-		if renderLine && (ppu.Cycle == 337 || ppu.Cycle == 339) {
-			ppu.Read(0x2000 | ppu.v&0x0FFF) // unused nametable fetches
-		}
-		if preLine && ppu.Cycle >= 280 && ppu.Cycle <= 304 {
-			ppu.copyY()
-		}
-		if renderLine {
-			if fetchCycle && ppu.Cycle%8 == 0 {
-				ppu.incrementX()
-			}
-			if ppu.Cycle == 256 {
-				ppu.incrementY()
-			}
-			if ppu.Cycle == 257 {
-				ppu.copyX()
-			}
-		}
-	}
-
-	// sprite logic
-	if ppu.Cycle == 1 {
+	if cycle == 1 {
 		ppu.overflowDot = -1
 	}
-	if renderingEnabled && visibleLine {
-		if ppu.Cycle == 65 {
-			ppu.overflowDot = ppu.overflowScanDot()
+
+	// What a dot does depends on the line and on the part of the line it
+	// is in: the first case that applies. Most dots are of the last
+	// kind, which is why it is written out here: with the pixel and the
+	// fetches in functions of their own, the whole emulator is several
+	// percent slower.
+	switch {
+	case !visibleLine && line != ppu.timing.preLine:
+		// post-render line and vertical blank: nothing is fetched or
+		// drawn
+		if renderingEnabled && cycle == 257 {
+			ppu.clearSprites()
 		}
-		if ppu.Cycle == ppu.overflowDot {
-			ppu.flagSpriteOverflow = 1
+
+	case !renderingEnabled:
+		if visibleLine && cycle >= 1 && cycle <= 256 {
+			ppu.renderBackdrop()
 		}
-	}
-	if renderingEnabled {
-		if ppu.Cycle == 257 {
+
+	case cycle == 0:
+		// idle
+
+	case cycle > 336:
+		if cycle == 337 || cycle == 339 {
+			ppu.read(0x2000 | ppu.v&0x0FFF) // unused nametable fetches
+		}
+
+	case cycle > 256 && cycle <= 320:
+		// the sprites of the next line
+		if cycle == 257 {
+			ppu.copyX()
 			if visibleLine {
 				ppu.evaluateSprites()
 			} else {
-				ppu.spriteCount = 0
-				ppu.extraCount = 0
+				ppu.clearSprites()
 			}
 		}
-		if renderLine && ppu.Cycle >= 257 && ppu.Cycle <= 320 {
+		if !visibleLine && cycle >= 280 && cycle <= 304 {
+			ppu.copyY()
+		}
+		if cycle&1 != 0 { // the even dots fetch nothing
 			ppu.fetchSprite()
+		}
+
+	default:
+		// dots 1-256 draw a pixel and fetch the background 2 tiles
+		// further on; dots 321-336 fetch the first 2 tiles of the next
+		// line
+		if visibleLine && cycle <= 256 {
+			// the background and sprite pixels, 0 if transparent
+			x := cycle - 1
+			var background, sprite byte
+			if ppu.flagShowBackground != 0 {
+				background = ppu.backgroundPixel()
+			}
+			if ppu.flagShowSprites != 0 {
+				if ppu.spriteLineStale {
+					ppu.buildSpriteLine()
+				}
+				sprite = ppu.spriteLine[x]
+			}
+			if x < 8 {
+				if ppu.flagShowLeftBackground == 0 {
+					background = 0
+				}
+				if ppu.flagShowLeftSprites == 0 {
+					sprite = 0
+				}
+			}
+			mux := pixelMux[sprite&0x7F][background&0x0F]
+			if mux&muxZeroHit != 0 && x < 255 {
+				ppu.flagSpriteZeroHit = 1
+			}
+			ppu.setPixel(x, line, ppu.colors[mux&0x1F])
+
+			// sprite overflow; overflowDot is always one of these dots
+			// (overflowScanDot returns -1 or a dot from 66 to 240)
+			if cycle == 65 {
+				ppu.overflowDot = ppu.overflowScanDot()
+			}
+			if cycle == ppu.overflowDot {
+				ppu.flagSpriteOverflow = 1
+			}
+		}
+
+		// the shift registers move on, odd dots fetch a byte and every
+		// 8th dot loads the fetched tile into the shift registers
+		ppu.tileData <<= 4
+		v := ppu.v
+		switch cycle & 7 {
+		case 1:
+			ppu.nameTableByte = ppu.read(0x2000 | (v & 0x0FFF))
+		case 3:
+			address := 0x23C0 | (v & 0x0C00) | ((v >> 4) & 0x38) | ((v >> 2) & 0x07)
+			shift := ((v >> 4) & 4) | (v & 2)
+			ppu.attributeTableByte = ((ppu.read(address) >> shift) & 3) << 2
+		case 5:
+			ppu.lowTileByte = ppu.read(ppu.tileAddress())
+		case 7:
+			ppu.highTileByte = ppu.read(ppu.tileAddress() + 8)
+		case 0:
+			ppu.storeTileData()
+			ppu.incrementX()
+		}
+		if cycle == 256 {
+			ppu.incrementY()
 		}
 	}
 
 	// vblank logic
-	if ppu.ScanLine == ppu.timing.vblankLine && ppu.Cycle == 1 {
-		ppu.setVerticalBlank()
+	if cycle == 1 {
+		if line == ppu.timing.vblankLine {
+			ppu.setVerticalBlank()
+		} else if line == ppu.timing.preLine {
+			ppu.clearVerticalBlank()
+			ppu.flagSpriteZeroHit = 0
+			ppu.flagSpriteOverflow = 0
+		}
 	}
-	if preLine && ppu.Cycle == 1 {
-		ppu.clearVerticalBlank()
-		ppu.flagSpriteZeroHit = 0
-		ppu.flagSpriteOverflow = 0
-	}
+	ppu.dots++
 }
 
 const (

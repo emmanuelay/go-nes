@@ -9,4 +9,4 @@ mkdir -p "$out"
 CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 \
 	CGO_CFLAGS="-mmacosx-version-min=26.0" \
 	CGO_LDFLAGS="-mmacosx-version-min=26.0" \
-	go build -buildmode=c-archive -trimpath -o "$out/libnes.a" ./libnes
+	go build -buildmode=c-archive -trimpath -pgo=../default.pgo -o "$out/libnes.a" ./libnes

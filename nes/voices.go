@@ -115,10 +115,12 @@ func (apu *APU) setVoices(v Voices) {
 		apu.mixer.changed = true
 	}
 	p.on, p.voices = on, v
+	apu.mixCycle = 0
 }
 
 // levels returns the channels' current hardware levels.
 func (apu *APU) levels() [5]byte {
+	apu.syncTimers()
 	return [5]byte{apu.pulse1.output(), apu.pulse2.output(),
 		apu.triangle.output(), apu.noise.output(), apu.dmc.output()}
 }

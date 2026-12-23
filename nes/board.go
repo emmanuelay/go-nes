@@ -153,9 +153,6 @@ func (b *board) Write(address uint16, value byte) {
 	}
 }
 
-func (b *board) Step() {
-}
-
 func (b *board) Save(encoder *gob.Encoder) error {
 	encoder.Encode(b.prg)
 	encoder.Encode(b.chr)

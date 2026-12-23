@@ -2,6 +2,9 @@ package nes
 
 import "image/color"
 
+// Palette is the screen colour of each of the NES's 64 colours. A PPU
+// caches the ones the game is using: change it before creating a console,
+// not after.
 var Palette [64]color.RGBA
 
 func init() {

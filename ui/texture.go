@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/go-gl/gl/v2.1/gl"
 )
@@ -130,12 +131,28 @@ func (t *Texture) loadThumbnail(romPath string) image.Image {
 	}
 }
 
+// thumbnailClient gives up on a server that stops answering, so that a
+// download's goroutine always ends.
+var thumbnailClient = &http.Client{Timeout: 30 * time.Second}
+
 func (t *Texture) downloadThumbnail(romPath, hash string) error {
-	url := thumbnailURL(hash)
-	filename := thumbnailPath(hash)
+	if err := fetchThumbnail(thumbnailURL(hash), thumbnailPath(hash)); err != nil {
+		return err
+	}
+
+	t.ch <- romPath
+
+	return nil
+}
+
+// fetchThumbnail downloads url to filename. The file is written under
+// another name and renamed when complete: the main loop (and the macOS
+// app) takes whatever is at filename for the thumbnail, and would never
+// replace a part of one left there by a download that failed.
+func fetchThumbnail(url, filename string) error {
 	dir, _ := path.Split(filename)
 
-	resp, err := http.Get(url)
+	resp, err := thumbnailClient.Get(url)
 	if err != nil {
 		return err
 	}
@@ -145,17 +162,21 @@ func (t *Texture) downloadThumbnail(romPath, hash string) error {
 		return err
 	}
 
-	file, err := os.Create(filename)
+	file, err := os.CreateTemp(dir, "download-*")
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer os.Remove(file.Name()) // unless renamed
 
-	if _, err := io.Copy(file, resp.Body); err != nil {
+	_, err = io.Copy(file, resp.Body)
+	if err == nil {
+		err = file.Chmod(0644)
+	}
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
-
-	t.ch <- romPath
-
-	return nil
+	return os.Rename(file.Name(), filename)
 }

@@ -37,7 +37,6 @@ const (
 type session struct {
 	console  *nes.Console
 	hash     string
-	audio    chan [2]float32
 	runAhead int // frames shown ahead of the game
 }
 
@@ -76,9 +75,9 @@ func nes_open(path *C.char, errbuf *C.char, errsize C.int) C.uintptr_t {
 	s := &session{
 		console: console,
 		hash:    fmt.Sprintf("%x", md5.Sum(data)),
-		audio:   make(chan [2]float32, 48000),
 	}
-	console.SetAudioChannel(s.audio)
+	// samples wait in the console for nes_read_audio, up to a second of them
+	console.SetAudioBuffer(48000)
 	s.load(-1)
 	return C.uintptr_t(cgo.NewHandle(s))
 }
@@ -284,19 +283,8 @@ func nes_render_test_note(js *C.char, triangle, pulse, noise, channel, duty C.in
 //
 //export nes_read_audio
 func nes_read_audio(h C.uintptr_t, dst *C.float, max C.int) C.int {
-	out := unsafe.Slice((*float32)(unsafe.Pointer(dst)), 2*int(max))
-	ch := get(h).audio
-	n := 0
-	for n < int(max) {
-		select {
-		case v := <-ch:
-			out[2*n], out[2*n+1] = v[0], v[1]
-			n++
-		default:
-			return C.int(n)
-		}
-	}
-	return C.int(n)
+	out := unsafe.Slice((*[2]float32)(unsafe.Pointer(dst)), int(max))
+	return C.int(get(h).console.ReadAudio(out))
 }
 
 // nes_save_slot saves the game to slot 0-9; it returns 0 on success.

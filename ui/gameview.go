@@ -26,7 +26,8 @@ type GameView struct {
 	suppressed [2][8]bool
 	resetHeld  bool
 
-	pacer framePacer
+	pacer   framePacer
+	samples [4096][2]float32 // audio on its way from the console to the player
 }
 
 func NewGameView(director *Director, console *nes.Console, title, hash string) View {
@@ -65,7 +66,7 @@ func (view *GameView) save(snapshot int) {
 func (view *GameView) Enter() {
 	gl.ClearColor(0, 0, 0, 1)
 	view.director.SetTitle(view.title)
-	view.console.SetAudioChannel(view.director.audio.channel)
+	view.console.SetAudioBuffer(audioSampleRate)
 	view.console.SetAudioSampleRate(view.director.audio.sampleRate)
 	view.console.SetStereoWidth(view.director.settings.Stereo)
 	view.console.SetVoices(view.director.settings.voices())
@@ -76,7 +77,6 @@ func (view *GameView) Enter() {
 func (view *GameView) Exit() {
 	view.menu.open = false
 	view.director.window.SetKeyCallback(nil)
-	view.console.SetAudioChannel(nil)
 	view.console.SetAudioSampleRate(0)
 	view.save(-1)
 }
@@ -114,8 +114,16 @@ func (view *GameView) Update(t, dt float64) {
 	for range n {
 		console.StepFrame()
 	}
+	// hand the frames' sound to the player in one go
 	audio := view.director.audio
-	console.AdjustAudioSampleRate(audioRate(speed, len(audio.channel)))
+	for {
+		k := console.ReadAudio(view.samples[:])
+		if k == 0 {
+			break
+		}
+		audio.Write(view.samples[:k])
+	}
+	console.AdjustAudioSampleRate(audioRate(speed, audio.Queued()))
 	gl.BindTexture(gl.TEXTURE_2D, view.texture)
 	if n > 0 {
 		setTexture(console.Buffer())

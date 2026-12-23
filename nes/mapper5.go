@@ -80,9 +80,6 @@ func (m *Mapper5) Load(decoder *gob.Decoder) error {
 	return decoder.Decode(&m.s)
 }
 
-func (m *Mapper5) Step() {
-}
-
 // ---- PRG
 
 // prgBank returns, for a CPU address in $6000-$FFFF, the bank register

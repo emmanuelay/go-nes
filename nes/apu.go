@@ -1,6 +1,9 @@
 package nes
 
-import "encoding/gob"
+import (
+	"encoding/gob"
+	"math"
+)
 
 var lengthTable = []byte{
 	10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
@@ -58,6 +61,7 @@ func init() {
 type APU struct {
 	console     *Console
 	channel     chan [2]float32 // stereo samples: left, right
+	samples     [][2]float32    // where they go instead if SetAudioBuffer set it up
 	sampleRate  float64         // CPU cycles per audio sample (0: no audio)
 	muted       bool            // no samples are produced (while running ahead)
 	sampleTime  float64         // the current cycle's time, in output samples
@@ -80,6 +84,12 @@ type APU struct {
 	resetDelay  int            // CPU cycles until a $4017 write resets the sequencer
 	expansion   expansionAudio // the cartridge's sound chip, if any
 	timing      *regionTiming
+
+	// derived from the state above, not saved
+	timerCycle    uint64 // cycle the channel timers have run to (see syncTimers)
+	frameNext     int    // frameCycle of the sequencer's next step (see scheduleFrameStep)
+	lengthPending bool   // a write to a length counter may wait for the end of the cycle
+	mixCycle      uint64 // the channels' levels stay as last mixed until this cycle (see mixLevels)
 }
 
 func NewAPU(console *Console) *APU {
@@ -101,9 +111,11 @@ func (apu *APU) setTiming(t *regionTiming) {
 	apu.timing = t
 	apu.noise.table = t.noise
 	apu.dmc.table = t.dmc
+	apu.scheduleFrameStep()
 }
 
 func (apu *APU) Save(encoder *gob.Encoder) error {
+	apu.syncTimers()
 	encoder.Encode(apu.cycle)
 	encoder.Encode(apu.framePeriod)
 	encoder.Encode(apu.frameCycle)
@@ -130,29 +142,84 @@ func (apu *APU) Load(decoder *gob.Decoder) error {
 	apu.triangle.Load(decoder)
 	apu.noise.Load(decoder)
 	apu.dmc.Load(decoder)
+	// the timers in a save are up to date, and the rest follows from the
+	// loaded state
+	apu.timerCycle = apu.cycle
+	apu.mixCycle = 0
+	apu.scheduleFrameStep()
 	return nil
 }
 
 func (apu *APU) Step() {
 	apu.cycle++
-	apu.stepTimer()
-	apu.stepFrameCounter()
-	// length counter writes take effect after the sequencer clocked them
-	apu.pulse1.length.apply(&apu.pulse1.lengthValue, &apu.pulse1.lengthEnabled)
-	apu.pulse2.length.apply(&apu.pulse2.lengthValue, &apu.pulse2.lengthEnabled)
-	apu.triangle.length.apply(&apu.triangle.lengthValue, &apu.triangle.lengthEnabled)
-	apu.noise.length.apply(&apu.noise.lengthValue, &apu.noise.lengthEnabled)
+	if apu.dmc.enabled {
+		level := apu.dmc.value
+		apu.dmc.stepTimer()
+		if apu.dmc.value != level {
+			apu.mixCycle = 0
+		}
+	}
+	// the frame sequencer has nothing to do on most cycles
+	apu.frameCycle++
+	if apu.frameCycle >= apu.frameNext {
+		apu.stepFrameCounter()
+	}
+	if apu.lengthPending {
+		apu.applyLengthWrites()
+	}
 	if apu.sampleRate > 0 && !apu.muted {
-		if apu.voice.on {
-			apu.feedVoices()
-		} else {
-			apu.mix()
+		if apu.cycle >= apu.mixCycle {
+			apu.mixLevels()
 		}
 		apu.sampleTime += 1 / apu.sampleRate
 		for apu.nextSample < int64(apu.sampleTime) {
 			apu.sendSample()
 		}
 	}
+}
+
+// applyLengthWrites makes this cycle's writes to the length counters take
+// effect, after the sequencer clocked them.
+func (apu *APU) applyLengthWrites() {
+	apu.lengthPending = false
+	apu.syncTimers()
+	apu.mixCycle = 0
+	apu.pulse1.length.apply(&apu.pulse1.lengthValue, &apu.pulse1.lengthEnabled)
+	apu.pulse2.length.apply(&apu.pulse2.lengthValue, &apu.pulse2.lengthEnabled)
+	apu.triangle.length.apply(&apu.triangle.lengthValue, &apu.triangle.lengthEnabled)
+	apu.noise.length.apply(&apu.noise.lengthValue, &apu.noise.lengthEnabled)
+}
+
+// mixLevels passes the channels' levels on to the output, and works out
+// until when they stay as they are: until a timer moves an audible
+// channel's sequence on. Whatever else changes a level (a register write,
+// the frame sequencer, the DMC, a setting) sets mixCycle to 0. A
+// cartridge's sound chip can change its output on any cycle.
+func (apu *APU) mixLevels() {
+	apu.syncTimers()
+	if apu.voice.on {
+		apu.feedVoices()
+	} else {
+		apu.mix()
+	}
+	if apu.expansion != nil {
+		return
+	}
+	next := uint64(math.MaxUint64)
+	// the pulse timers are clocked on even cycles only
+	if apu.pulse1.volume() != 0 {
+		next = min(next, (apu.cycle/2+uint64(apu.pulse1.timerValue)+1)*2)
+	}
+	if apu.pulse2.volume() != 0 {
+		next = min(next, (apu.cycle/2+uint64(apu.pulse2.timerValue)+1)*2)
+	}
+	if apu.triangle.audible() {
+		next = min(next, apu.cycle+uint64(apu.triangle.timerValue)+1)
+	}
+	if apu.noise.volume() != 0 {
+		next = min(next, apu.cycle+uint64(apu.noise.timerValue)+1)
+	}
+	apu.mixCycle = next
 }
 
 // startSamples restarts sample output at rate CPU cycles per sample, with
@@ -173,19 +240,31 @@ func (apu *APU) startSamples(rate, sampleRate float64) {
 		}
 	}
 	apu.mixer.changed = true
+	apu.mixCycle = 0
 }
 
+// sendSample hands the next sample to the front end: it is kept in
+// samples for ReadAudio if SetAudioBuffer set that up, and sent to the
+// channel otherwise.
 func (apu *APU) sendSample() {
 	i := apu.nextSample
 	apu.nextSample++
 	var l, r float32
 	if apu.voice.on {
+		apu.syncTimers() // voices follow the sequences between their steps
 		l, r = apu.voiceSample(i)
 	} else {
 		l, r = apu.left.take(i), apu.right.take(i)
 	}
 	apu.lastMix = [2]float32{l, r}
 	sample := [2]float32{apu.filters[0].Step(l), apu.filters[1].Step(r)}
+	if apu.samples != nil {
+		// like a full channel, a full buffer drops the sample
+		if len(apu.samples) < cap(apu.samples) {
+			apu.samples = append(apu.samples, sample)
+		}
+		return
+	}
 	select {
 	case apu.channel <- sample:
 	default:
@@ -212,6 +291,7 @@ func (apu *APU) mix() {
 
 // output is the mono mix of all channels, as on the console.
 func (apu *APU) output() float32 {
+	apu.syncTimers()
 	p1 := apu.pulse1.output()
 	p2 := apu.pulse2.output()
 	t := apu.triangle.output()
@@ -225,7 +305,9 @@ func (apu *APU) output() float32 {
 	return pulseOut + tndOut
 }
 
-// stepFrameCounter advances the frame sequencer by one CPU cycle.
+// stepFrameCounter runs the frame sequencer on the cycles it has something
+// to do: on its steps (frameCycle has reached frameNext) and while a reset
+// is pending.
 //
 // 4-step mode: quarter, half, quarter, half + frame IRQ
 // 5-step mode: quarter, half, quarter, (nothing), half
@@ -233,14 +315,13 @@ func (apu *APU) stepFrameCounter() {
 	if apu.resetDelay > 0 {
 		apu.resetDelay--
 		if apu.resetDelay == 0 {
-			apu.frameCycle = 0
+			apu.frameCycle = 1 // this cycle is the first of the new sequence
 			if apu.framePeriod == 5 {
 				apu.quarterFrame()
 				apu.halfFrame()
 			}
 		}
 	}
-	apu.frameCycle++
 	t := apu.timing
 	switch apu.frameCycle {
 	case t.frameStep1, t.frameStep3:
@@ -270,26 +351,66 @@ func (apu *APU) stepFrameCounter() {
 			apu.frameCycle = 0
 		}
 	}
+	apu.scheduleFrameStep()
+}
+
+// scheduleFrameStep sets frameNext to the sequencer's next step after
+// frameCycle, so the cycles in between can skip stepFrameCounter. It must
+// be called whenever frameCycle jumps, the mode or the region changes or a
+// reset is scheduled.
+func (apu *APU) scheduleFrameStep() {
+	if apu.resetDelay > 0 {
+		apu.frameNext = 0 // every cycle counts down to the reset
+		return
+	}
+	// the frameCycle values on which stepFrameCounter does something
+	t := apu.timing
+	steps := [...]int{t.frameStep1, t.frameStep2, t.frameStep3, t.frameStep4 - 1, t.frameStep4, t.frameLength4}
+	if apu.framePeriod != 4 {
+		steps = [...]int{t.frameStep1, t.frameStep2, t.frameStep3, t.frameStep5, t.frameLength5, t.frameLength5}
+	}
+	for _, step := range steps {
+		if step > apu.frameCycle {
+			apu.frameNext = step
+			return
+		}
+	}
+	// past the last step (the mode changed late in the sequence): nothing
+	// happens until the sequencer is reset
+	apu.frameNext = math.MaxInt
 }
 
 func (apu *APU) quarterFrame() {
+	apu.syncTimers()
+	apu.mixCycle = 0
 	apu.stepEnvelope()
 }
 
 func (apu *APU) halfFrame() {
+	apu.syncTimers()
+	apu.mixCycle = 0
 	apu.stepSweep()
 	apu.stepLength()
 }
 
-func (apu *APU) stepTimer() {
-	if apu.cycle%2 == 0 {
-		apu.pulse1.stepTimer()
-		apu.pulse2.stepTimer()
+// syncTimers runs the pulse, triangle and noise timers up to the current
+// cycle. They only matter when they move a channel that is heard, and what
+// they count with only changes on register writes and frame sequencer
+// steps, so they are run in one go before each of those instead of on
+// every CPU cycle.
+func (apu *APU) syncTimers() {
+	cycles := apu.cycle - apu.timerCycle
+	if cycles == 0 {
+		return
 	}
+	// the pulse timers are clocked on even cycles only
+	ticks := apu.cycle/2 - apu.timerCycle/2
+	apu.timerCycle = apu.cycle
+	apu.pulse1.stepTimer(ticks)
+	apu.pulse2.stepTimer(ticks)
 	// the noise and DMC periods are in CPU cycles
-	apu.noise.stepTimer()
-	apu.dmc.stepTimer()
-	apu.triangle.stepTimer()
+	apu.noise.stepTimer(cycles)
+	apu.triangle.stepTimer(cycles)
 }
 
 func (apu *APU) stepEnvelope() {
@@ -334,6 +455,9 @@ func (apu *APU) readRegister(address uint16) byte {
 }
 
 func (apu *APU) writeRegister(address uint16, value byte) {
+	apu.syncTimers()
+	apu.mixCycle = 0
+	apu.lengthPending = true
 	switch address {
 	case 0x4000:
 		apu.pulse1.writeControl(value)
@@ -452,6 +576,7 @@ func (apu *APU) writeFrameCounter(value byte) {
 	} else {
 		apu.resetDelay = frameResetDelayOdd
 	}
+	apu.scheduleFrameStep()
 }
 
 // Delays before a $4017 write resets the frame sequencer. Hardware takes 3
@@ -602,13 +727,18 @@ func (p *Pulse) writeTimerHigh(value byte) {
 	p.dutyValue = 0
 }
 
-func (p *Pulse) stepTimer() {
-	if p.timerValue == 0 {
-		p.timerValue = p.timerPeriod
-		p.dutyValue = (p.dutyValue + 1) % 8
-	} else {
-		p.timerValue--
+// stepTimer clocks the timer ticks times. The timer counts down from
+// timerPeriod and steps the duty sequence on the tick after reaching zero.
+func (p *Pulse) stepTimer(ticks uint64) {
+	if ticks <= uint64(p.timerValue) {
+		p.timerValue -= uint16(ticks)
+		return
 	}
+	// it reloads once now, and again every period+1 ticks
+	ticks -= uint64(p.timerValue) + 1
+	period := uint64(p.timerPeriod) + 1
+	p.dutyValue = byte((uint64(p.dutyValue) + 1 + ticks/period) % 8)
+	p.timerValue = p.timerPeriod - uint16(ticks%period)
 }
 
 func (p *Pulse) stepEnvelope() {
@@ -664,13 +794,18 @@ func (p *Pulse) sweep() {
 }
 
 func (p *Pulse) output() byte {
+	if dutyTable[p.dutyMode][p.dutyValue] == 0 {
+		return 0
+	}
+	return p.volume()
+}
+
+// volume is the channel's level while its duty sequence is high.
+func (p *Pulse) volume() byte {
 	if !p.enabled {
 		return 0
 	}
 	if p.lengthValue == 0 {
-		return 0
-	}
-	if dutyTable[p.dutyMode][p.dutyValue] == 0 {
 		return 0
 	}
 	if p.timerPeriod < 8 || p.timerPeriod > 0x7FF {
@@ -745,15 +880,19 @@ func (t *Triangle) writeTimerHigh(value byte) {
 	t.counterReload = true
 }
 
-func (t *Triangle) stepTimer() {
-	if t.timerValue == 0 {
-		t.timerValue = t.timerPeriod
-		if t.lengthValue > 0 && t.counterValue > 0 {
-			t.dutyValue = (t.dutyValue + 1) % 32
-		}
-	} else {
-		t.timerValue--
+// stepTimer clocks the timer ticks times, like Pulse.stepTimer. The
+// sequence only advances while both counters are running.
+func (t *Triangle) stepTimer(ticks uint64) {
+	if ticks <= uint64(t.timerValue) {
+		t.timerValue -= uint16(ticks)
+		return
 	}
+	ticks -= uint64(t.timerValue) + 1
+	period := uint64(t.timerPeriod) + 1
+	if t.lengthValue > 0 && t.counterValue > 0 {
+		t.dutyValue = byte((uint64(t.dutyValue) + 1 + ticks/period) % 32)
+	}
+	t.timerValue = t.timerPeriod - uint16(ticks%period)
 }
 
 func (t *Triangle) stepLength() {
@@ -774,19 +913,15 @@ func (t *Triangle) stepCounter() {
 }
 
 func (t *Triangle) output() byte {
-	if !t.enabled {
-		return 0
-	}
-	if t.timerPeriod < 3 {
-		return 0
-	}
-	if t.lengthValue == 0 {
-		return 0
-	}
-	if t.counterValue == 0 {
+	if !t.audible() {
 		return 0
 	}
 	return triangleTable[t.dutyValue]
+}
+
+// audible reports whether the channel's level follows its sequence.
+func (t *Triangle) audible() bool {
+	return t.enabled && t.timerPeriod >= 3 && t.lengthValue != 0 && t.counterValue != 0
 }
 
 // Noise
@@ -867,10 +1002,11 @@ func (n *Noise) writeLength(value byte) {
 	n.envelopeStart = true
 }
 
-// stepTimer runs one CPU cycle: the shift register clocks every
-// timerPeriod cycles.
-func (n *Noise) stepTimer() {
-	if n.timerValue == 0 {
+// stepTimer clocks the timer ticks times, shifting the register each time
+// it reloads: every timerPeriod ticks.
+func (n *Noise) stepTimer(ticks uint64) {
+	for ticks > uint64(n.timerValue) {
+		ticks -= uint64(n.timerValue) + 1
 		n.timerValue = n.timerPeriod - 1
 		var shift byte
 		if n.mode {
@@ -882,9 +1018,8 @@ func (n *Noise) stepTimer() {
 		b2 := (n.shiftRegister >> shift) & 1
 		n.shiftRegister >>= 1
 		n.shiftRegister |= (b1 ^ b2) << 14
-	} else {
-		n.timerValue--
 	}
+	n.timerValue -= uint16(ticks)
 }
 
 func (n *Noise) stepEnvelope() {
@@ -911,13 +1046,18 @@ func (n *Noise) stepLength() {
 }
 
 func (n *Noise) output() byte {
+	if n.shiftRegister&1 == 1 {
+		return 0
+	}
+	return n.volume()
+}
+
+// volume is the channel's level while the shift register's low bit is 0.
+func (n *Noise) volume() byte {
 	if !n.enabled {
 		return 0
 	}
 	if n.lengthValue == 0 {
-		return 0
-	}
-	if n.shiftRegister&1 == 1 {
 		return 0
 	}
 	if n.envelopeEnabled {
@@ -1009,11 +1149,11 @@ func (d *DMC) restart() {
 	d.currentLength = d.sampleLength
 }
 
+// stepTimer runs the channel for one CPU cycle while it is enabled.
 func (d *DMC) stepTimer() {
-	if !d.enabled {
-		return
+	if d.currentLength > 0 && d.bitCount == 0 {
+		d.stepReader()
 	}
-	d.stepReader()
 	if d.tickValue == 0 {
 		d.tickValue = d.tickPeriod - 1
 		d.stepShifter()
@@ -1022,22 +1162,22 @@ func (d *DMC) stepTimer() {
 	}
 }
 
+// stepReader fetches the next sample byte into the empty shift register,
+// stalling the CPU.
 func (d *DMC) stepReader() {
-	if d.currentLength > 0 && d.bitCount == 0 {
-		d.cpu.stall += 4
-		d.shiftRegister = d.cpu.Read(d.currentAddress)
-		d.bitCount = 8
-		d.currentAddress++
-		if d.currentAddress == 0 {
-			d.currentAddress = 0x8000
-		}
-		d.currentLength--
-		if d.currentLength == 0 {
-			if d.loop {
-				d.restart()
-			} else if d.irq {
-				d.interrupt = true
-			}
+	d.cpu.stall += 4
+	d.shiftRegister = d.cpu.Read(d.currentAddress)
+	d.bitCount = 8
+	d.currentAddress++
+	if d.currentAddress == 0 {
+		d.currentAddress = 0x8000
+	}
+	d.currentLength--
+	if d.currentLength == 0 {
+		if d.loop {
+			d.restart()
+		} else if d.irq {
+			d.interrupt = true
 		}
 	}
 }

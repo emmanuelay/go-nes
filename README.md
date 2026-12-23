@@ -236,6 +236,22 @@ menu.
 Save states, battery RAM, settings and thumbnails are kept in `~/.nes`. They
 are keyed by each ROM's MD5 and shared by both front ends.
 
+## Profile-guided optimization
+
+`default.pgo` is a CPU profile of the emulator running games. The Go compiler
+finds it next to the `main` package and uses it to optimize the code that runs
+most, which makes the emulator about 5% faster; `macos/build-libnes.sh` passes
+the same file when it builds the macOS app's core. A profile of older code
+still helps, so it only needs refreshing after large changes to `nes/`:
+
+    go test -c -trimpath -o /tmp/nes.test ./nes
+    NES_BENCH_ROMS=path/to/game.nes /tmp/nes.test -test.run '^$' -test.bench 'Frame|RunAhead' \
+        -test.benchtime 3000x -test.cpuprofile default.pgo
+
+`NES_BENCH_ROMS` lists the games to profile, separated like `PATH`; without
+it the benchmarks run a small built-in program. `-trimpath` and running the
+test binary from `/tmp` keep the paths of your machine out of the profile.
+
 ## Documentation
 
 Interested in writing your own emulator? Curious about the NES internals?

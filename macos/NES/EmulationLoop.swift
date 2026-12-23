@@ -235,7 +235,9 @@ private struct TickStats {
     var ticks = 0, frames = 0, perTick = [0, 0, 0]
     var step = 0.0, draw = 0.0, maxStep = 0.0, ahead = 0.0
 
-    mutating func record(game: String, start: Double, stepped: Int, step: Double, draw: Double,
+    /// `game` is only worked out for the report: this is called every
+    /// tick, and making the name allocates.
+    mutating func record(game: @autoclosure () -> String, start: Double, stepped: Int, step: Double, draw: Double,
                          refresh: Double, queued: Int, ahead: Double) {
         guard Self.enabled else { return }
         if last > 0 { maxGap = max(maxGap, start - last) }
@@ -250,7 +252,7 @@ private struct TickStats {
         self.ahead += ahead
         guard start - since >= 1 else { return }
         let ms = { (v: Double) in String(format: "%.2f", v * 1000) }
-        let line = "[\(game)] ticks/s \(ticks) frames/s \(frames) by-frames 0:\(perTick[0]) 1:\(perTick[1]) 2+:\(perTick[2])"
+        let line = "[\(game())] ticks/s \(ticks) frames/s \(frames) by-frames 0:\(perTick[0]) 1:\(perTick[1]) 2+:\(perTick[2])"
             + " maxgap \(ms(maxGap))ms step \(ms(self.step / Double(ticks)))ms maxstep \(ms(maxStep))ms"
             + " draw \(ms(self.draw / Double(ticks)))ms refresh \(String(format: "%.2f", refresh)) queued \(queued) ahead \(ms(self.ahead / Double(ticks)))ms\n"
         FileHandle.standardError.write(line.data(using: .utf8)!)

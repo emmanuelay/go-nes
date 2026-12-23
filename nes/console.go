@@ -19,11 +19,11 @@ type Console struct {
 	Controller2 *Controller
 	Mapper      Mapper
 	RAM         []byte
+	ahead       *snapshot // where RunAhead rewinds to, reused every frame
 
-	region    Region
-	timing    *regionTiming
-	palPhase  int    // PAL: CPU cycles since the last one with 4 PPU dots (0-4)
-	aheadBack []byte // RunAhead's copy of the frame being drawn
+	region   Region
+	timing   *regionTiming
+	palPhase int // PAL: CPU cycles since the last one with 4 PPU dots (0-4)
 
 	nameTables nameTableMapper // set if the mapper supplies the nametables
 	cpuWatcher cpuWriteWatcher // set if the mapper listens to PPU writes
@@ -50,7 +50,6 @@ func NewConsole(path string) (*Console, error) {
 	console.Mapper = mapper
 	console.CPU = NewCPU(&console)
 	console.APU = NewAPU(&console)
-	console.CPU.irqLine = console.APU.irqLine
 	if m, ok := mapper.(expansionAudio); ok {
 		console.APU.expansion = m
 	}
@@ -120,11 +119,10 @@ func (console *Console) Step() int {
 	return console.CPU.Step()
 }
 
-// runPPU runs the PPU (and mapper) for n dots.
+// runPPU runs the PPU for n dots.
 func (console *Console) runPPU(n int) {
 	for range n {
 		console.PPU.Step()
-		console.Mapper.Step()
 	}
 }
 
@@ -165,10 +163,30 @@ func (console *Console) SetButtons2(buttons [8]bool) {
 	console.Controller2.SetButtons(buttons)
 }
 
-// SetAudioChannel sets where the APU sends its samples: stereo pairs,
-// left then right. Samples are dropped when the channel is full.
+// SetAudioChannel makes the console send the samples it produces,
+// stereo pairs, left then right, to channel, dropping those it has no room for, or nowhere if it is nil.
+// It ends what SetAudioBuffer set up: the last of the two called decides
+// where the samples go.
 func (console *Console) SetAudioChannel(channel chan [2]float32) {
 	console.APU.channel = channel
+	console.APU.samples = nil
+}
+
+// SetAudioBuffer makes the console keep the samples it produces, up to
+// size of them, for ReadAudio instead of sending them to the audio
+// channel. A front end that collects them once per frame saves a channel
+// operation, with its lock, per sample on either side.
+func (console *Console) SetAudioBuffer(size int) {
+	console.APU.samples = make([][2]float32, 0, size)
+}
+
+// ReadAudio moves the oldest samples kept by SetAudioBuffer to dst, as
+// many as fit, and returns how many it moved.
+func (console *Console) ReadAudio(dst [][2]float32) int {
+	apu := console.APU
+	n := copy(dst, apu.samples)
+	apu.samples = apu.samples[:copy(apu.samples, apu.samples[n:])]
+	return n
 }
 
 // SetStereoWidth spreads the sound channels across the stereo field, as
@@ -177,6 +195,7 @@ func (console *Console) SetAudioChannel(channel chan [2]float32) {
 // and the triangle and any cartridge sound in the middle.
 func (console *Console) SetStereoWidth(width float64) {
 	console.APU.mixer.setWidth(float32(min(max(width, 0), 1)))
+	console.APU.mixCycle = 0
 }
 
 // SetVoices changes how the sound channels sound; the zero Voices (all
@@ -209,40 +228,54 @@ func (console *Console) SetAudioSampleRate(sampleRate float64) {
 // more frames with the buttons as they are and no sound, so Buffer has
 // the last of them, then rewinds the console to where it was. Games
 // react to a button a frame or more after it is pressed; showing frames
-// ahead hides that delay. It returns an error if the state could not be
-// saved, without running anything.
+// ahead hides that delay. The error is always nil: it is from when the
+// console was rewound by way of a save state, which could fail.
 func (console *Console) RunAhead(frames int) error {
-	var state bytes.Buffer
-	if err := console.Save(gob.NewEncoder(&state)); err != nil {
-		return err
+	if console.ahead == nil {
+		console.ahead = new(snapshot)
 	}
-	// the frame being drawn is not part of the state, but its first dots
-	// are already drawn (StepFrame ends after the instruction that ends a
-	// frame): keep them, or the rewound frame shows the prediction's
-	back := console.PPU.back
-	console.aheadBack = append(console.aheadBack[:0], back.Pix...)
+	state := console.ahead
+	state.save(console)
 	console.APU.muted = true
 	for i := 0; i < frames; i++ {
 		console.StepFrame()
 	}
 	console.APU.muted = false
-	err := console.Load(gob.NewDecoder(&state))
-	copy(console.PPU.back.Pix, console.aheadBack)
-	return err
+	state.restore(console)
+	return nil
 }
 
+// SaveState writes a save state to filename. The file is written under
+// another name and renamed, so a save that fails or is interrupted leaves
+// the previous one as it was.
 func (console *Console) SaveState(filename string) error {
-	dir, _ := path.Split(filename)
+	// encoded in memory first: Save does not report every failed write
+	var state bytes.Buffer
+	if err := console.Save(gob.NewEncoder(&state)); err != nil {
+		return err
+	}
+	dir, name := path.Split(filename)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	file, err := os.Create(filename)
+	// under a name of its own: both front ends keep their saves in
+	// ~/.nes, and two saves of one file at once must not share it
+	file, err := os.CreateTemp(dir, name+".*.tmp")
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	encoder := gob.NewEncoder(file)
-	return console.Save(encoder)
+	defer os.Remove(file.Name()) // unless renamed
+	_, err = file.Write(state.Bytes())
+	if err == nil {
+		err = file.Chmod(0644)
+	}
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), filename)
 }
 
 // saveHeader starts every save state. Save states from before it existed
@@ -303,7 +336,10 @@ func (console *Console) LoadState(filename string) error {
 	return console.Load(decoder)
 }
 
-func (console *Console) Load(decoder *gob.Decoder) error {
+// Load replaces the console's state with a save state. If it fails, the
+// console is left as it was, as long as the save is of the game it is
+// running: the ROM itself is in a save state too, and is not put back.
+func (console *Console) Load(decoder *gob.Decoder) (err error) {
 	var header saveHeader
 	if err := decoder.Decode(&header); err != nil {
 		return fmt.Errorf("unsupported save state: %w", err)
@@ -311,6 +347,15 @@ func (console *Console) Load(decoder *gob.Decoder) error {
 	if header.Version != saveVersion {
 		return fmt.Errorf("unsupported save state version %d", header.Version)
 	}
+	// a save that was cut short fails part of the way in: put back what
+	// it had replaced by then
+	var undo snapshot
+	undo.save(console)
+	defer func() {
+		if err != nil {
+			undo.restore(console)
+		}
+	}()
 	decoder.Decode(&console.RAM)
 	console.CPU.Load(decoder)
 	console.APU.Load(decoder)

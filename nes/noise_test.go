@@ -11,16 +11,20 @@ func TestNoisePeriod(t *testing.T) {
 		cpuWrite(c, 0x4015, 0x08)
 		cpuWrite(c, 0x400E, 0x80|index) // short mode
 		n := &c.APU.noise
-		for range 100000 { // settle into the 93-step loop
+		step := func() {
 			c.APU.Step()
+			c.APU.syncTimers()
+		}
+		for range 100000 { // settle into the 93-step loop
+			step()
 		}
 		for n.timerValue != n.timerPeriod-1 { // just after a shift
-			c.APU.Step()
+			step()
 		}
 		start := n.shiftRegister
 		cycles := 0
 		for {
-			c.APU.Step()
+			step()
 			cycles++
 			if n.shiftRegister == start && n.timerValue == n.timerPeriod-1 {
 				break

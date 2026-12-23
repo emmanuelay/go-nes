@@ -30,10 +30,9 @@ func TestNoSpriteLimit(t *testing.T) {
 		}
 	}
 	// the 10th sprite, at x 180, is drawn from its pattern
-	ppu.flagShowSprites = 1
 	ppu.extraPatterns[1] = 0x11111111
-	ppu.Cycle = 181 + 3
-	if i, color := ppu.spritePixel(); i != 9 || color != 1 {
-		t.Fatalf("spritePixel at the 10th sprite = %d, %d; want 9, 1", i, color)
+	ppu.buildSpriteLine()
+	if got := ppu.spriteLine[180+3]; got != 0x11 {
+		t.Fatalf("spriteLine at the 10th sprite = %#x, want 0x11 (colour 1 of a sprite palette)", got)
 	}
 }

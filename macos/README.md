@@ -15,6 +15,9 @@ Requires macOS 26 or later on Apple Silicon, Xcode, Go and
 The Xcode build runs `build-libnes.sh`, which compiles the Go core into
 `build/libnes/`. Regenerate the project after adding or removing source files.
 
+The core is optimized with the CPU profile `default.pgo` in the repository
+root; the main README says how to refresh it.
+
 ## Release
 
     ./release.sh --adhoc     # self-signed, as the published releases are

@@ -79,6 +79,7 @@ func TestTriangleVoices(t *testing.T) {
 	for i := 0; len(sine) < 1<<14; i++ {
 		c.APU.Step()
 		if i > 20000 && i%every == 0 {
+			c.APU.syncTimers()
 			stairs = append(stairs, float32(c.APU.triangle.output()))
 			smooth = append(smooth, c.APU.triangleVoice(false))
 			sine = append(sine, c.APU.triangleVoice(true))
